@@ -82,14 +82,17 @@ jobs:
           if [ $(echo $PBFS | wc -w) -gt 1 ]; then osmium merge *.osm.pbf -o merged.osm.pbf; else mv *.osm.pbf merged.osm.pbf; fi
           if [ -n "$BBOX_IN" ]; then
             osmium extract -b "$BBOX_IN" -s smart --set-bounds merged.osm.pbf -o area.osm.pbf
-            BBOX="$BBOX_IN"
           else
             mv merged.osm.pbf area.osm.pbf
-            BBOX=$(osmium fileinfo -e -g data.bbox area.osm.pbf | tr -d '() ')
+          fi
+          osmium tags-filter area.osm.pbf w/highway r/type=restriction n/highway=motorway_junction -o roads.osm.pbf
+          # Emprise : celle imposée, sinon celle du réseau routier (et non des limites maritimes de l'extrait)
+          if [ -n "$BBOX_IN" ]; then BBOX="$BBOX_IN"; else
+            osmium tags-filter area.osm.pbf w/highway -o hw.osm.pbf
+            BBOX=$(osmium fileinfo -e -g data.bbox hw.osm.pbf | tr -d '() '); rm -f hw.osm.pbf
           fi
           echo "BBOX=$BBOX" >> $GITHUB_ENV
           echo "Emprise : $BBOX"
-          osmium tags-filter area.osm.pbf w/highway r/type=restriction n/highway=motorway_junction -o roads.osm.pbf
           osmium tags-filter area.osm.pbf nwr/amenity nwr/shop nwr/tourism nwr/railway=station,halt nwr/leisure nwr/aeroway=aerodrome nwr/historic -o pois.osm.pbf
           rm -f merged.osm.pbf
           ls -la
@@ -124,7 +127,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: 25
 
       - name: Fond de carte
         run: |
