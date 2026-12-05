@@ -77,7 +77,7 @@ jobs:
           mkdir -p work out
           cd work
           for p in $PBFS; do
-            curl -sSfL --retry 3 -o "$p.osm.pbf" "https://download.geofabrik.de/europe/france/$p-latest.osm.pbf"
+            curl -sSfL --retry 6 --retry-delay 30 --retry-all-errors -o "$p.osm.pbf" "https://download.geofabrik.de/europe/france/$p-latest.osm.pbf"
           done
           if [ $(echo $PBFS | wc -w) -gt 1 ]; then osmium merge *.osm.pbf -o merged.osm.pbf; else mv *.osm.pbf merged.osm.pbf; fi
           if [ -n "$BBOX_IN" ]; then
