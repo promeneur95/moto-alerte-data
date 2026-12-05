@@ -1,16 +1,18 @@
 # Données hors ligne de Moto Alerte
 
-Données publiques préparées chaque mois pour l'application Android **Moto Alerte**
-(Île-de-France + Oise) : aucune donnée personnelle, aucun code de l'application.
+Données publiques préparées chaque mois pour l'application Android **Moto Alerte**, région par
+région (`tools/offline/regions.json` : les 13 régions métropolitaines, plus « Île-de-France + Oise ») :
+aucune donnée personnelle, aucun code de l'application.
 
 | Fichier | Contenu |
 |---|---|
-| `roads.bin` | Tronçons roulables d'OpenStreetMap : limitations (dans chaque sens), noms, numéros, panneaux des bretelles, graphe d'itinéraire, interdictions de tourner, sorties d'autoroute, index spatial |
+| `roads.bin` | Tronçons roulables d'OpenStreetMap : limitations (dans chaque sens), noms, numéros, péages, panneaux des bretelles, graphe d'itinéraire, interdictions de tourner, sorties d'autoroute, index spatial |
 | `search.sqlite` | Communes, voies et numéros (Base Adresse Nationale, à défaut BANO) et lieux utiles d'OpenStreetMap, index plein texte |
 | `map.pmtiles` | Fond de carte vectoriel (schéma OpenMapTiles, généré avec planetiler) |
 
-L'appli lit `https://github.com/promeneur95/moto-alerte-data/releases/download/data/manifest.json`
-(version, adresses, tailles et empreintes SHA-256 des fichiers de la dernière version).
+L'appli lit l'index `https://github.com/promeneur95/moto-alerte-data/releases/download/data/regions.json`
+puis le manifeste de chaque région (version, adresses, tailles et empreintes SHA-256 des fichiers).
+`data/manifest.json` (Île-de-France + Oise) reste publié pour les versions 0.9 de l'appli.
 
 Préparation : `.github/workflows/build-data.yml` (le 3 de chaque mois, ou à la demande).
 

@@ -3,7 +3,8 @@
 Base routière hors ligne de Moto Alerte (roads.bin), à partir d'un extrait OpenStreetMap (.osm.pbf).
 
 Contenu, lu tel quel par l'appli (fichier projeté en mémoire, petit-boutiste, entiers 32 bits) :
-  - tronçons roulables (enregistrement de 32 octets, dont l'indice de leur premier arc) : type de voie, sens unique, limitations (générale / sens du tracé / sens
+  - tronçons roulables (enregistrement de 32 octets, dont l'indice de leur premier arc) : type de voie,
+    drapeaux (1 rond-point, 2 tunnel, 4 accès riverains, 8 péage), sens unique, limitations (générale / sens du tracé / sens
     inverse), nom, numéro, panneaux de direction des bretelles, géométrie ;
   - graphe d'itinéraire : nœuds de jonction, arcs (longueur, durée dans chaque sens), adjacence ;
   - interdictions de tourner (no_* / only_*, via un nœud) ;
@@ -159,7 +160,7 @@ class Reader(osmium.SimpleHandler):
             return
         keep = {k: t.get(k) for k in ("highway", "name", "ref", "oneway", "junction", "maxspeed", "zone:maxspeed",
                                        "maxspeed:type", "source:maxspeed", "maxspeed:forward", "maxspeed:backward",
-                                       "destination", "destination:ref", "tunnel", "access") if t.get(k) is not None}
+                                       "destination", "destination:ref", "tunnel", "access", "toll") if t.get(k) is not None}
         self.ways.append((w.id, keep, nodes, lats, lons))
 
     def relation(self, r):
@@ -266,6 +267,8 @@ def build(pbf, out, version):
             flags |= 2
         if t.get("access") == "destination":
             flags |= 4
+        if t.get("toll") == "yes":
+            flags |= 8
         pt_start = len(pt_lat)
         way_rec += struct.pack("<iiBbBBBBHiiii", pt_start, len(nodes), HW_CODE[hw], oneway, flags,
                                min(ms or 0, 255), min(mf or 0, 255), min(mb or 0, 255), 0,

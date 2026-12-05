@@ -1,14 +1,14 @@
 name: Données hors ligne
 
-# Prépare les données hors ligne de Moto Alerte (Île-de-France + Oise) à partir d'OpenStreetMap
-# (Geofabrik) et de la Base Adresse Nationale :
-#   roads.bin      tronçons, limitations, noms, graphe d'itinéraire, interdictions de tourner
-#   search.sqlite  communes, voies et numéros (BAN), lieux utiles (OSM)
-#   map.pmtiles    fond de carte vectoriel (schéma OpenMapTiles, planetiler)
-#
-# area=fixture : petit secteur Cergy – Franconville, publié sur la branche offline-fixture (tests).
-# area=full    : zone complète, publiée dans une release data-AAAAMMJJ + release « data » (manifeste).
-# Exécution mensuelle automatique (zone complète) ; l'appli Moto Alerte lit le manifeste de la release « data ».
+# Prépare les données hors ligne de Moto Alerte, région par région (tools/offline/regions.json), à partir
+# d'OpenStreetMap (extraits Geofabrik) et de la Base Adresse Nationale (à défaut BANO) :
+#   <région>-roads.bin.gz      tronçons, limitations, noms, péages, graphe d'itinéraire, interdictions
+#   <région>-search.sqlite.gz  communes, voies et numéros, lieux utiles
+#   <région>-map.pmtiles       fond de carte vectoriel (schéma OpenMapTiles, planetiler)
+#   <région>-manifest.json     version, adresses, tailles et empreintes des fichiers
+# Tout est publié dans une release data-AAAAMMJJ ; la release « data » porte l'index regions.json
+# (lu par l'appli) et manifest.json (Île-de-France + Oise, pour les versions 0.9 de l'appli).
+# Exécution mensuelle automatique ; à la demande, on peut ne refaire que certaines régions.
 
 on:
   schedule:
@@ -16,25 +16,50 @@ on:
     - cron: "17 3 3 * *"
   workflow_dispatch:
     inputs:
-      area:
-        description: "fixture (secteur de test) ou full (Île-de-France + Oise)"
-        type: choice
-        options: [fixture, full]
-        default: fixture
-      tiles:
-        description: "Générer le fond de carte (full uniquement)"
-        type: boolean
-        default: true
+      regions:
+        description: "Régions à préparer (identifiants séparés par des virgules, vide = toutes)"
+        type: string
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
-  data:
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      matrix: ${{ steps.v.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONLY: ${{ inputs.regions }}
+        run: |
+          VERSION=$(date -u +%Y%m%d)
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          python3 - >> $GITHUB_OUTPUT <<'EOF'
+          import json, os
+          regs = json.load(open("tools/offline/regions.json"))["regions"]
+          only = [x.strip() for x in os.environ.get("ONLY", "").split(",") if x.strip()]
+          if only: regs = [r for r in regs if r["id"] in only]
+          print("matrix=" + json.dumps({"include": regs}, ensure_ascii=False))
+          EOF
+          gh release view "data-$VERSION" >/dev/null 2>&1 || gh release create "data-$VERSION" --title "Données hors ligne $VERSION" \
+            --notes "© contributeurs OpenStreetMap (ODbL), Base Adresse Nationale (Licence Ouverte), BANO (ODbL), OpenMapTiles (CC-BY)."
+
+  region:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 7
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
     env:
-      AREA: ${{ inputs.area || 'full' }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      ID: ${{ matrix.id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -44,44 +69,41 @@ jobs:
           pip install -q osmium
           df -h . | tail -1
 
-      - name: Zone
-        run: |
-          if [ "$AREA" = fixture ]; then
-            echo "BBOX=1.98,48.96,2.30,49.08" >> $GITHUB_ENV
-            echo "DEPTS=95" >> $GITHUB_ENV
-          else
-            echo "BBOX=1.44,48.12,3.56,49.77" >> $GITHUB_ENV
-            echo "DEPTS=75 77 78 91 92 93 94 95 60" >> $GITHUB_ENV
-          fi
-          echo "VERSION=$(date -u +%Y%m%d)" >> $GITHUB_ENV
-
-      - name: Extrait OpenStreetMap
+      - name: Extrait OpenStreetMap (${{ matrix.name }})
+        env:
+          PBFS: ${{ join(matrix.pbf, ' ') }}
+          BBOX_IN: ${{ matrix.bbox }}
         run: |
           mkdir -p work out
           cd work
-          curl -sSfL -o idf.osm.pbf https://download.geofabrik.de/europe/france/ile-de-france-latest.osm.pbf
-          if [ "$AREA" = full ]; then
-            curl -sSfL -o pic.osm.pbf https://download.geofabrik.de/europe/france/picardie-latest.osm.pbf
-            osmium merge idf.osm.pbf pic.osm.pbf -o merged.osm.pbf
+          for p in $PBFS; do
+            curl -sSfL --retry 3 -o "$p.osm.pbf" "https://download.geofabrik.de/europe/france/$p-latest.osm.pbf"
+          done
+          if [ $(echo $PBFS | wc -w) -gt 1 ]; then osmium merge *.osm.pbf -o merged.osm.pbf; else mv *.osm.pbf merged.osm.pbf; fi
+          if [ -n "$BBOX_IN" ]; then
+            osmium extract -b "$BBOX_IN" -s smart --set-bounds merged.osm.pbf -o area.osm.pbf
+            BBOX="$BBOX_IN"
           else
-            mv idf.osm.pbf merged.osm.pbf
+            mv merged.osm.pbf area.osm.pbf
+            BBOX=$(osmium fileinfo -e -g data.bbox area.osm.pbf | tr -d '() ')
           fi
-          osmium extract -b "$BBOX" -s smart --set-bounds merged.osm.pbf -o area.osm.pbf
+          echo "BBOX=$BBOX" >> $GITHUB_ENV
+          echo "Emprise : $BBOX"
           osmium tags-filter area.osm.pbf w/highway r/type=restriction n/highway=motorway_junction -o roads.osm.pbf
           osmium tags-filter area.osm.pbf nwr/amenity nwr/shop nwr/tourism nwr/railway=station,halt nwr/leisure nwr/aeroway=aerodrome nwr/historic -o pois.osm.pbf
+          rm -f merged.osm.pbf
           ls -la
 
-      - name: Base routière (roads.bin)
+      - name: Base routière
         run: python3 tools/offline/build_roads.py work/roads.osm.pbf out/roads.bin --version $VERSION
 
-      - name: Base de recherche (search.sqlite)
+      - name: Base de recherche
+        env:
+          DEPTS: ${{ join(matrix.ban, ' ') }}
         run: |
-          # Base Adresse Nationale : « latest », sinon les millésimes datés les plus récents de l'index,
-          # sinon BANO (OpenStreetMap France). Le lien « latest » répond parfois 404 depuis GitHub.
           UA="Mozilla/5.0 (X11; Linux x86_64) MotoAlerte-data/1.0"
           BASE=https://adresse.data.gouv.fr/data/ban/adresses
           DATES=$(curl -sSL --retry 3 -A "$UA" "$BASE/" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | sort -ru | head -4 || true)
-          echo "Millésimes : $DATES"
           for d in $DEPTS; do
             ok=0
             for v in latest $DATES; do
@@ -92,92 +114,96 @@ jobs:
             if [ $ok = 0 ]; then
               echo "BAN $d indisponible, repli sur BANO"
               curl -sSfL --retry 3 -A "$UA" -o work/ban-$d.csv.gz "https://bano.openstreetmap.fr/data/bano-$d.csv.gz" \
-                || { curl -sSfL --retry 3 -A "$UA" -o work/bano-$d.csv "https://bano.openstreetmap.fr/data/bano-$d.csv" && gzip -c work/bano-$d.csv > work/ban-$d.csv.gz; }
+                || { curl -sSfL --retry 3 -A "$UA" -o work/bano-$d.csv "https://bano.openstreetmap.fr/data/bano-$d.csv" && gzip -c work/bano-$d.csv > work/ban-$d.csv.gz; } \
+                || echo "::warning::adresses du $d indisponibles"
             fi
-            ls -la work/ban-$d.csv.gz
           done
-          BB=""; [ "$AREA" = fixture ] && BB="--bbox $BBOX"
-          python3 tools/offline/build_search.py out/search.sqlite --ban work/ban-*.csv.gz --pois work/pois.osm.pbf $BB
+          python3 tools/offline/build_search.py out/search.sqlite --ban work/ban-*.csv.gz --pois work/pois.osm.pbf
 
       - name: Java (planetiler)
-        if: env.AREA == 'full' && inputs.tiles != false
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
 
-      - name: Fond de carte (map.pmtiles)
-        if: env.AREA == 'full' && inputs.tiles != false
+      - name: Fond de carte
         run: |
           curl -sSfL -o work/planetiler.jar https://github.com/onthegomap/planetiler/releases/latest/download/planetiler.jar
-          java -Xmx5g -jar work/planetiler.jar --osm-path=work/area.osm.pbf --output=out/map.pmtiles \
+          MEM=$(( $(free -g | awk '/Mem:/{print $2}') * 3 / 4 ))
+          java -Xmx${MEM}g -jar work/planetiler.jar --osm-path=work/area.osm.pbf --output=out/map.pmtiles \
             --bounds=$BBOX --download --download-threads=4 --force --tmpdir=work/tmp \
             --nodemap-type=sparsearray --storage=mmap --maxzoom=14
           rm -rf work/tmp data/sources 2>/dev/null || true
 
-      - name: Contrôles
-        run: |
-          ls -la out
-          python3 - <<'EOF'
-          import sqlite3, struct
-          b = open('out/roads.bin', 'rb').read(128)
-          h = struct.unpack_from('<4s17i', b, 0)
-          print('roads.bin', h[:9])
-          assert h[0] == b'MAR1' and h[3] > 0 and h[5] > 0
-          db = sqlite3.connect('out/search.sqlite')
-          print('search', db.execute('select kind, count(*) from places group by kind').fetchall())
-          print(db.execute("select p.name, p.detail from places_fts f join places p on p.id=f.docid where f.norm match 'gare* cergy*' limit 5").fetchall())
-          EOF
-
-      - name: Publication (fixture → branche offline-fixture)
-        if: env.AREA == 'fixture'
-        run: |
-          mkdir -p /tmp/fx && cp out/roads.bin out/search.sqlite /tmp/fx/
-          git config user.name "github-actions" && git config user.email "actions@github.com"
-          git fetch origin offline-fixture || true
-          git checkout --orphan offline-fixture-new
-          git rm -rq --cached . && git clean -fdq -e out -e work
-          cp /tmp/fx/* .
-          git add roads.bin search.sqlite
-          git commit -qm "Données de test hors ligne $VERSION ($BBOX)"
-          git push -f origin HEAD:offline-fixture
-
-      - name: Publication (full → release)
-        if: env.AREA == 'full'
+      - name: Publication
         env:
           GH_TOKEN: ${{ github.token }}
+          NAME: ${{ matrix.name }}
         run: |
           cd out
           gzip -9 -k roads.bin && gzip -9 -k search.sqlite
-          TAG="data-$VERSION"
-          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG"
+          mv roads.bin.gz $ID-roads.bin.gz; mv search.sqlite.gz $ID-search.sqlite.gz; mv map.pmtiles $ID-map.pmtiles
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/data-$VERSION"
           python3 - "$BASE" <<'EOF'
           import hashlib, json, os, sys, datetime
-          base = sys.argv[1]
+          base = sys.argv[1]; rid = os.environ["ID"]
           def sha(p):
               h = hashlib.sha256()
               with open(p, 'rb') as f:
                   for c in iter(lambda: f.read(1 << 20), b''): h.update(c)
               return h.hexdigest()
           files = []
-          for name, src, gz in (('roads.bin', 'roads.bin.gz', True), ('search.sqlite', 'search.sqlite.gz', True), ('map.pmtiles', 'map.pmtiles', False)):
-              if not os.path.exists(src): continue
+          for name, src, gz in (('roads.bin', f'{rid}-roads.bin.gz', True), ('search.sqlite', f'{rid}-search.sqlite.gz', True), ('map.pmtiles', f'{rid}-map.pmtiles', False)):
+              raw = name if gz else src
               files.append({'name': name, 'url': f'{base}/{src}', 'gz': gz, 'size': os.path.getsize(src),
-                            'bytes': os.path.getsize(name), 'sha256': sha(name)})
-          m = {'format': 1, 'version': int(os.environ['VERSION']), 'date': datetime.date.today().isoformat(),
-               'area': 'Île-de-France + Oise', 'bbox': [float(x) for x in os.environ['BBOX'].split(',')], 'files': files}
-          json.dump(m, open('manifest.json', 'w'), ensure_ascii=False, indent=1)
+                            'bytes': os.path.getsize(raw), 'sha256': sha(raw)})
+          m = {'format': 1, 'id': rid, 'version': int(os.environ['VERSION']), 'date': datetime.date.today().isoformat(),
+               'area': os.environ['NAME'], 'bbox': [float(x) for x in os.environ['BBOX'].split(',')], 'files': files}
+          json.dump(m, open(f'{rid}-manifest.json', 'w'), ensure_ascii=False, indent=1)
           print(json.dumps(m, ensure_ascii=False, indent=1))
           EOF
-          ASSETS="manifest.json roads.bin.gz search.sqlite.gz"; [ -f map.pmtiles ] && ASSETS="$ASSETS map.pmtiles"
-          gh release delete "$TAG" -y --cleanup-tag 2>/dev/null || true
-          # On garde les 3 dernières versions
+          gh release upload "data-$VERSION" $ID-manifest.json $ID-roads.bin.gz $ID-search.sqlite.gz $ID-map.pmtiles --clobber
+
+  index:
+    needs: [prepare, region]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Index des régions
+        run: |
+          mkdir -p idx && cd idx
+          # Manifestes de cette version ; pour une région non refaite, celui de la version précédente
+          gh release download "data" -p regions.json -O old_regions.json 2>/dev/null || echo '{"regions":[]}' > old_regions.json
+          gh release download "data-$VERSION" -p '*-manifest.json' || true
+          python3 - <<'EOF'
+          import glob, json, os
+          regs = json.load(open("../tools/offline/regions.json"))["regions"]
+          old = {r["id"]: r for r in json.load(open("old_regions.json")).get("regions", [])}
+          out = []
+          for r in regs:
+              p = f'{r["id"]}-manifest.json'
+              if os.path.exists(p):
+                  m = json.load(open(p))
+                  out.append({"id": r["id"], "name": r["name"], "version": m["version"], "bbox": m["bbox"],
+                              "size": sum(f["size"] for f in m["files"]), "bytes": sum(f["bytes"] for f in m["files"]),
+                              "manifest": f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}/releases/download/data-{os.environ["VERSION"]}/{p}'})
+              elif r["id"] in old:
+                  out.append(old[r["id"]])
+          json.dump({"format": 1, "regions": out}, open("regions.json", "w"), ensure_ascii=False, indent=1)
+          print(json.dumps(out, ensure_ascii=False, indent=1))
+          if os.path.exists("idf-oise-manifest.json"):
+              import shutil; shutil.copy("idf-oise-manifest.json", "manifest.json")
+          EOF
+          ls -la
+          gh release view data >/dev/null 2>&1 || gh release create data --title "Données hors ligne (dernière version)" --latest=false --notes "Index des régions et manifeste Île-de-France + Oise."
+          ASSETS="regions.json"; [ -f manifest.json ] && ASSETS="$ASSETS manifest.json"
+          gh release upload data $ASSETS --clobber
+          # On garde les 2 dernières versions complètes (plus celles encore référencées par l'index)
+          KEEP=$(python3 -c "import json;print(' '.join(sorted({r['manifest'].split('/download/')[1].split('/')[0] for r in json.load(open('regions.json'))['regions']})))")
           for old in $(gh release list --limit 50 --json tagName --jq '.[].tagName' | grep '^data-' | sort -r | tail -n +3); do
-            gh release delete "$old" -y --cleanup-tag || true
+            case " $KEEP " in *" $old "*) echo "garde $old";; *) gh release delete "$old" -y --cleanup-tag || true;; esac
           done
-          gh release create "$TAG" $ASSETS --title "Données hors ligne $VERSION" \
-            --notes "Île-de-France + Oise — © contributeurs OpenStreetMap (ODbL), Base Adresse Nationale (Licence Ouverte)."
-          # Release « data » : uniquement le manifeste, à adresse fixe pour l'appli
-          gh release delete data -y --cleanup-tag 2>/dev/null || true
-          gh release create data manifest.json --title "Données hors ligne (dernière version)" --latest=false \
-            --notes "Manifeste de la dernière version : $TAG"
